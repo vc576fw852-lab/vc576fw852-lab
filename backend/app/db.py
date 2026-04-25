@@ -6,7 +6,19 @@ from pathlib import Path
 from sqlalchemy import create_engine
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
-DATA_DIR = Path(os.environ.get("LOVE_COUNTER_DATA_DIR", Path(__file__).resolve().parent.parent / "data"))
+def _default_data_dir() -> Path:
+    # Honour explicit override first, then a Fly-style /data volume mount,
+    # otherwise fall back to a local "data/" alongside the package.
+    override = os.environ.get("LOVE_COUNTER_DATA_DIR")
+    if override:
+        return Path(override)
+    fly_volume = Path("/data")
+    if fly_volume.exists() and os.access(fly_volume, os.W_OK):
+        return fly_volume
+    return Path(__file__).resolve().parent.parent / "data"
+
+
+DATA_DIR = _default_data_dir()
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 PHOTOS_DIR = DATA_DIR / "photos"
 PHOTOS_DIR.mkdir(parents=True, exist_ok=True)
