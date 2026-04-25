@@ -25,3 +25,4 @@ dist/
 
 # TypeScript build outputs
 *.tsbuildinfo
+test-plan.md

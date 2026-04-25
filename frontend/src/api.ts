@@ -1,8 +1,13 @@
+// ---------- DTOs ----------
+
 export interface MemberDTO {
   slot: 1 | 2;
   name: string | null;
   photo_url: string | null;
 }
+
+export type ThemeName = "rose" | "aurora" | "sunset" | "ocean" | "forest";
+export type Appearance = "dark" | "light" | "auto";
 
 export interface PairDTO {
   id: string;
@@ -11,6 +16,8 @@ export interface PairDTO {
   invite_token: string | null;
   members: MemberDTO[];
   me_slot: 1 | 2;
+  theme: ThemeName;
+  appearance: Appearance;
 }
 
 export interface InviteInfo {
@@ -18,6 +25,73 @@ export interface InviteInfo {
   full: boolean;
   inviter_name: string | null;
   inviter_photo_url: string | null;
+}
+
+export type Recurrence = "none" | "yearly" | "monthly";
+export type Palette = "rose" | "violet" | "peach" | "mint" | "sky" | "amber";
+
+export interface EventDTO {
+  id: string;
+  title: string;
+  on_date: string; // YYYY-MM-DD
+  recurrence: Recurrence;
+  color: Palette;
+  note: string | null;
+  created_by_slot: number | null;
+  created_at: string;
+}
+
+export type CountdownIcon =
+  | "hourglass"
+  | "heart"
+  | "plane"
+  | "rocket"
+  | "cake"
+  | "star"
+  | "ring"
+  | "calendar"
+  | "graduation"
+  | "bell";
+
+export interface CountdownDTO {
+  id: string;
+  title: string;
+  started_on: string; // YYYY-MM-DD
+  target_on: string; // YYYY-MM-DD
+  color: Palette;
+  icon: CountdownIcon;
+  note: string | null;
+  created_by_slot: number | null;
+  created_at: string;
+}
+
+export interface WishDTO {
+  id: string;
+  title: string;
+  done: boolean;
+  order_index: number;
+  created_by_slot: number | null;
+  completed_at: string | null;
+  created_at: string;
+}
+
+export interface CapsuleDTO {
+  id: string;
+  author_slot: 1 | 2;
+  title: string | null;
+  unlock_on: string; // YYYY-MM-DD
+  is_unlocked: boolean;
+  body: string | null; // null while locked
+  opened_at: string | null;
+  created_at: string;
+}
+
+export interface DashboardDTO {
+  pair: PairDTO;
+  events: EventDTO[];
+  countdowns: CountdownDTO[];
+  wishes: WishDTO[];
+  capsules: CapsuleDTO[];
 }
 
 const API_BASE = (import.meta.env.VITE_API_BASE || "").replace(/\/$/, "");
@@ -71,23 +145,30 @@ export const api = {
 
   getMyPair: (token: string) => request<PairDTO>("/api/pair/me", {}, token),
 
+  getDashboard: (token: string) =>
+    request<DashboardDTO>("/api/pair/me/dashboard", {}, token),
+
   updateStartDate: (token: string, startDate: string | null) =>
     request<PairDTO>(
       "/api/pair/me/start-date",
-      {
-        method: "PUT",
-        body: JSON.stringify({ start_date: startDate }),
-      },
+      { method: "PUT", body: JSON.stringify({ start_date: startDate }) },
       token,
     ),
 
   updateMe: (token: string, patch: { name?: string | null }) =>
     request<PairDTO>(
       "/api/pair/me",
-      {
-        method: "PUT",
-        body: JSON.stringify(patch),
-      },
+      { method: "PUT", body: JSON.stringify(patch) },
+      token,
+    ),
+
+  updateAppearance: (
+    token: string,
+    patch: { theme?: ThemeName; appearance?: Appearance },
+  ) =>
+    request<PairDTO>(
+      "/api/pair/me/appearance",
+      { method: "PUT", body: JSON.stringify(patch) },
       token,
     ),
 
@@ -103,4 +184,112 @@ export const api = {
 
   deletePhoto: (token: string) =>
     request<PairDTO>("/api/pair/me/photo", { method: "DELETE" }, token),
+
+  // events
+  listEvents: (token: string) =>
+    request<EventDTO[]>("/api/pair/me/events", {}, token),
+  createEvent: (
+    token: string,
+    body: Omit<EventDTO, "id" | "created_at" | "created_by_slot">,
+  ) =>
+    request<EventDTO>(
+      "/api/pair/me/events",
+      { method: "POST", body: JSON.stringify(body) },
+      token,
+    ),
+  updateEvent: (
+    token: string,
+    id: string,
+    body: Omit<EventDTO, "id" | "created_at" | "created_by_slot">,
+  ) =>
+    request<EventDTO>(
+      `/api/pair/me/events/${encodeURIComponent(id)}`,
+      { method: "PUT", body: JSON.stringify(body) },
+      token,
+    ),
+  deleteEvent: (token: string, id: string) =>
+    request<void>(
+      `/api/pair/me/events/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+      token,
+    ),
+
+  // countdowns
+  listCountdowns: (token: string) =>
+    request<CountdownDTO[]>("/api/pair/me/countdowns", {}, token),
+  createCountdown: (
+    token: string,
+    body: Omit<CountdownDTO, "id" | "created_at" | "created_by_slot">,
+  ) =>
+    request<CountdownDTO>(
+      "/api/pair/me/countdowns",
+      { method: "POST", body: JSON.stringify(body) },
+      token,
+    ),
+  updateCountdown: (
+    token: string,
+    id: string,
+    body: Omit<CountdownDTO, "id" | "created_at" | "created_by_slot">,
+  ) =>
+    request<CountdownDTO>(
+      `/api/pair/me/countdowns/${encodeURIComponent(id)}`,
+      { method: "PUT", body: JSON.stringify(body) },
+      token,
+    ),
+  deleteCountdown: (token: string, id: string) =>
+    request<void>(
+      `/api/pair/me/countdowns/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+      token,
+    ),
+
+  // wishes
+  listWishes: (token: string) => request<WishDTO[]>("/api/pair/me/wishes", {}, token),
+  createWish: (token: string, title: string) =>
+    request<WishDTO>(
+      "/api/pair/me/wishes",
+      { method: "POST", body: JSON.stringify({ title }) },
+      token,
+    ),
+  updateWish: (
+    token: string,
+    id: string,
+    patch: { title?: string; done?: boolean },
+  ) =>
+    request<WishDTO>(
+      `/api/pair/me/wishes/${encodeURIComponent(id)}`,
+      { method: "PUT", body: JSON.stringify(patch) },
+      token,
+    ),
+  deleteWish: (token: string, id: string) =>
+    request<void>(
+      `/api/pair/me/wishes/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+      token,
+    ),
+
+  // capsules
+  listCapsules: (token: string) =>
+    request<CapsuleDTO[]>("/api/pair/me/capsules", {}, token),
+  createCapsule: (
+    token: string,
+    body: { title: string | null; body: string; unlock_on: string },
+  ) =>
+    request<CapsuleDTO>(
+      "/api/pair/me/capsules",
+      { method: "POST", body: JSON.stringify(body) },
+      token,
+    ),
+  openCapsule: (token: string, id: string) =>
+    request<CapsuleDTO>(
+      `/api/pair/me/capsules/${encodeURIComponent(id)}/open`,
+      { method: "POST" },
+      token,
+    ),
+  deleteCapsule: (token: string, id: string) =>
+    request<void>(
+      `/api/pair/me/capsules/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+      token,
+    ),
 };

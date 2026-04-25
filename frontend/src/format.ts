@@ -44,3 +44,41 @@ export function localInputToIso(value: string): string | null {
 export function pad2(n: number): string {
   return String(n).padStart(2, "0");
 }
+
+// ---------- date-only helpers (YYYY-MM-DD) ----------
+
+export function todayIsoDate(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+export function parseIsoDate(s: string): Date {
+  // "YYYY-MM-DD" parsed as local midnight
+  const [y, m, day] = s.split("-").map((x) => parseInt(x, 10));
+  return new Date(y, (m || 1) - 1, day || 1);
+}
+
+export function isoToDateInput(s: string | null | undefined): string {
+  if (!s) return "";
+  return s.slice(0, 10);
+}
+
+export function dateInputToIso(s: string): string {
+  return s; // already YYYY-MM-DD
+}
+
+export function formatDayLong(s: string | null | undefined): string {
+  if (!s) return "—";
+  const d = parseIsoDate(s.slice(0, 10));
+  return d.toLocaleDateString(undefined, {
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+  });
+}
+
+export function daysBetween(aIso: string, bIso: string): number {
+  const a = parseIsoDate(aIso.slice(0, 10));
+  const b = parseIsoDate(bIso.slice(0, 10));
+  return Math.round((b.getTime() - a.getTime()) / 86_400_000);
+}

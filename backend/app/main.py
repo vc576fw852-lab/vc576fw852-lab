@@ -3,28 +3,48 @@ from __future__ import annotations
 import io
 import secrets
 import uuid
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from PIL import Image, ImageOps
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .db import Base, PHOTOS_DIR, engine, get_db
-from .models import Member, Pair
+from .db import (
+    Base,
+    PHOTOS_DIR,
+    engine,
+    get_db,
+    run_lightweight_migrations,
+)
+from .models import Capsule, Countdown, Event, Member, Pair, Wish
 from .schemas import (
+    CapsuleIn,
+    CapsuleOut,
+    CountdownIn,
+    CountdownOut,
     CreatePairResponse,
+    DashboardOut,
+    EventIn,
+    EventOut,
     JoinPairResponse,
     MemberOut,
     PairOut,
     UpdateMeIn,
+    UpdatePairAppearanceIn,
     UpdateStartDateIn,
+    WishIn,
+    WishOut,
+    WishUpdateIn,
 )
 
+run_lightweight_migrations()
 Base.metadata.create_all(bind=engine)
 
-app = FastAPI(title="Love Counter API", version="1.0.0")
+app = FastAPI(title="Love Counter API", version="2.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -51,6 +71,10 @@ def _new_token(nbytes: int = 18) -> str:
     return secrets.token_urlsafe(nbytes)
 
 
+def _today() -> date:
+    return datetime.now(timezone.utc).date()
+
+
 def _get_member(db: Session, token: str | None) -> Member:
     if not token:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Missing member token")
@@ -61,7 +85,6 @@ def _get_member(db: Session, token: str | None) -> Member:
 
 
 def _serialize_pair(pair: Pair, me_slot: int) -> PairOut:
-    # Invite token is only useful while one slot is empty.
     show_invite = len(pair.members) < 2
     return PairOut(
         id=pair.id,
@@ -77,6 +100,23 @@ def _serialize_pair(pair: Pair, me_slot: int) -> PairOut:
             for m in sorted(pair.members, key=lambda x: x.slot)
         ],
         me_slot=me_slot,
+        theme=pair.theme or "rose",
+        appearance=pair.appearance or "dark",
+    )
+
+
+def _serialize_capsule(c: Capsule, today_: date | None = None) -> CapsuleOut:
+    today_ = today_ or _today()
+    unlocked = c.unlock_on <= today_
+    return CapsuleOut(
+        id=c.id,
+        author_slot=c.author_slot,
+        title=c.title,
+        unlock_on=c.unlock_on,
+        is_unlocked=unlocked,
+        body=c.body if unlocked else None,
+        opened_at=c.opened_at,
+        created_at=c.created_at,
     )
 
 
@@ -88,7 +128,7 @@ def _auth(
     return member, db
 
 
-# ---------- routes ----------
+# ---------- pair / member ----------
 
 
 @app.get("/api/health")
@@ -132,7 +172,9 @@ def inspect_invite(invite_token: str, db: Session = Depends(get_db)) -> dict:
         "pair_id": pair.id,
         "full": len(pair.members) >= 2,
         "inviter_name": inviter.name if inviter else None,
-        "inviter_photo_url": f"/api/photos/{inviter.photo_id}" if inviter and inviter.photo_id else None,
+        "inviter_photo_url": (
+            f"/api/photos/{inviter.photo_id}" if inviter and inviter.photo_id else None
+        ),
     }
 
 
@@ -149,6 +191,21 @@ def update_start_date(
 ) -> PairOut:
     member, db = auth
     member.pair.start_date = payload.start_date
+    db.commit()
+    db.refresh(member.pair)
+    return _serialize_pair(member.pair, member.slot)
+
+
+@app.put("/api/pair/me/appearance", response_model=PairOut)
+def update_pair_appearance(
+    payload: UpdatePairAppearanceIn,
+    auth: tuple[Member, Session] = Depends(_auth),
+) -> PairOut:
+    member, db = auth
+    if payload.theme is not None:
+        member.pair.theme = payload.theme
+    if payload.appearance is not None:
+        member.pair.appearance = payload.appearance
     db.commit()
     db.refresh(member.pair)
     return _serialize_pair(member.pair, member.slot)
@@ -186,7 +243,6 @@ async def upload_photo(
     except Exception as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Unsupported image") from exc
 
-    # Center-crop to square then resize to keep the UI circles tidy.
     w, h = img.size
     side = min(w, h)
     left = (w - side) // 2
@@ -198,7 +254,6 @@ async def upload_photo(
     photo_path = PHOTOS_DIR / f"{photo_id}.jpg"
     img.save(photo_path, format="JPEG", quality=PHOTO_QUALITY, optimize=True)
 
-    # Clean up prior photo file to keep disk tidy.
     if member.photo_id:
         old_path = PHOTOS_DIR / f"{member.photo_id}.jpg"
         try:
@@ -229,10 +284,327 @@ def delete_photo(auth: tuple[Member, Session] = Depends(_auth)) -> PairOut:
 
 @app.get("/api/photos/{photo_id}")
 def get_photo(photo_id: str) -> FileResponse:
-    # Guard against traversal: photo_id must be pure hex.
     if not photo_id.isalnum():
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid photo id")
     path: Path = PHOTOS_DIR / f"{photo_id}.jpg"
     if not path.exists():
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Photo not found")
-    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=3600"})
+    return FileResponse(
+        path,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
+# ---------- events ----------
+
+
+@app.get("/api/pair/me/events", response_model=list[EventOut])
+def list_events(auth: tuple[Member, Session] = Depends(_auth)) -> list[EventOut]:
+    member, db = auth
+    rows = (
+        db.execute(
+            select(Event)
+            .where(Event.pair_id == member.pair_id)
+            .order_by(Event.on_date.asc())
+        )
+        .scalars()
+        .all()
+    )
+    return [EventOut.model_validate(r) for r in rows]
+
+
+@app.post("/api/pair/me/events", response_model=EventOut, status_code=status.HTTP_201_CREATED)
+def create_event(payload: EventIn, auth: tuple[Member, Session] = Depends(_auth)) -> EventOut:
+    member, db = auth
+    ev = Event(
+        id=_new_id(),
+        pair_id=member.pair_id,
+        title=payload.title.strip(),
+        on_date=payload.on_date,
+        recurrence=payload.recurrence,
+        color=payload.color,
+        note=(payload.note or None),
+        created_by_slot=member.slot,
+    )
+    db.add(ev)
+    db.commit()
+    db.refresh(ev)
+    return EventOut.model_validate(ev)
+
+
+@app.put("/api/pair/me/events/{event_id}", response_model=EventOut)
+def update_event(
+    event_id: str,
+    payload: EventIn,
+    auth: tuple[Member, Session] = Depends(_auth),
+) -> EventOut:
+    member, db = auth
+    ev = db.get(Event, event_id)
+    if ev is None or ev.pair_id != member.pair_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Event not found")
+    ev.title = payload.title.strip()
+    ev.on_date = payload.on_date
+    ev.recurrence = payload.recurrence
+    ev.color = payload.color
+    ev.note = payload.note or None
+    db.commit()
+    db.refresh(ev)
+    return EventOut.model_validate(ev)
+
+
+@app.delete("/api/pair/me/events/{event_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_event(event_id: str, auth: tuple[Member, Session] = Depends(_auth)) -> None:
+    member, db = auth
+    ev = db.get(Event, event_id)
+    if ev is None or ev.pair_id != member.pair_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Event not found")
+    db.delete(ev)
+    db.commit()
+
+
+# ---------- countdowns ----------
+
+
+@app.get("/api/pair/me/countdowns", response_model=list[CountdownOut])
+def list_countdowns(auth: tuple[Member, Session] = Depends(_auth)) -> list[CountdownOut]:
+    member, db = auth
+    rows = (
+        db.execute(
+            select(Countdown)
+            .where(Countdown.pair_id == member.pair_id)
+            .order_by(Countdown.target_on.asc())
+        )
+        .scalars()
+        .all()
+    )
+    return [CountdownOut.model_validate(r) for r in rows]
+
+
+@app.post(
+    "/api/pair/me/countdowns",
+    response_model=CountdownOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_countdown(
+    payload: CountdownIn, auth: tuple[Member, Session] = Depends(_auth)
+) -> CountdownOut:
+    member, db = auth
+    if payload.target_on < payload.started_on:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Target must be on/after start date")
+    cd = Countdown(
+        id=_new_id(),
+        pair_id=member.pair_id,
+        title=payload.title.strip(),
+        started_on=payload.started_on,
+        target_on=payload.target_on,
+        color=payload.color,
+        icon=payload.icon,
+        note=payload.note or None,
+        created_by_slot=member.slot,
+    )
+    db.add(cd)
+    db.commit()
+    db.refresh(cd)
+    return CountdownOut.model_validate(cd)
+
+
+@app.put("/api/pair/me/countdowns/{cd_id}", response_model=CountdownOut)
+def update_countdown(
+    cd_id: str, payload: CountdownIn, auth: tuple[Member, Session] = Depends(_auth)
+) -> CountdownOut:
+    member, db = auth
+    cd = db.get(Countdown, cd_id)
+    if cd is None or cd.pair_id != member.pair_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Countdown not found")
+    if payload.target_on < payload.started_on:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Target must be on/after start date")
+    cd.title = payload.title.strip()
+    cd.started_on = payload.started_on
+    cd.target_on = payload.target_on
+    cd.color = payload.color
+    cd.icon = payload.icon
+    cd.note = payload.note or None
+    db.commit()
+    db.refresh(cd)
+    return CountdownOut.model_validate(cd)
+
+
+@app.delete("/api/pair/me/countdowns/{cd_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_countdown(cd_id: str, auth: tuple[Member, Session] = Depends(_auth)) -> None:
+    member, db = auth
+    cd = db.get(Countdown, cd_id)
+    if cd is None or cd.pair_id != member.pair_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Countdown not found")
+    db.delete(cd)
+    db.commit()
+
+
+# ---------- wishes ----------
+
+
+@app.get("/api/pair/me/wishes", response_model=list[WishOut])
+def list_wishes(auth: tuple[Member, Session] = Depends(_auth)) -> list[WishOut]:
+    member, db = auth
+    rows = (
+        db.execute(
+            select(Wish)
+            .where(Wish.pair_id == member.pair_id)
+            .order_by(Wish.done.asc(), Wish.order_index.asc(), Wish.created_at.asc())
+        )
+        .scalars()
+        .all()
+    )
+    return [WishOut.model_validate(r) for r in rows]
+
+
+@app.post("/api/pair/me/wishes", response_model=WishOut, status_code=status.HTTP_201_CREATED)
+def create_wish(payload: WishIn, auth: tuple[Member, Session] = Depends(_auth)) -> WishOut:
+    member, db = auth
+    max_order = (
+        db.execute(
+            select(Wish.order_index)
+            .where(Wish.pair_id == member.pair_id)
+            .order_by(Wish.order_index.desc())
+            .limit(1)
+        )
+        .scalar()
+        or 0
+    )
+    w = Wish(
+        id=_new_id(),
+        pair_id=member.pair_id,
+        title=payload.title.strip(),
+        order_index=max_order + 1,
+        created_by_slot=member.slot,
+    )
+    db.add(w)
+    db.commit()
+    db.refresh(w)
+    return WishOut.model_validate(w)
+
+
+@app.put("/api/pair/me/wishes/{wish_id}", response_model=WishOut)
+def update_wish(
+    wish_id: str, payload: WishUpdateIn, auth: tuple[Member, Session] = Depends(_auth)
+) -> WishOut:
+    member, db = auth
+    w = db.get(Wish, wish_id)
+    if w is None or w.pair_id != member.pair_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Wish not found")
+    if payload.title is not None:
+        w.title = payload.title.strip()
+    if payload.done is not None and payload.done != w.done:
+        w.done = payload.done
+        w.completed_at = datetime.now(timezone.utc) if payload.done else None
+    db.commit()
+    db.refresh(w)
+    return WishOut.model_validate(w)
+
+
+@app.delete("/api/pair/me/wishes/{wish_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_wish(wish_id: str, auth: tuple[Member, Session] = Depends(_auth)) -> None:
+    member, db = auth
+    w = db.get(Wish, wish_id)
+    if w is None or w.pair_id != member.pair_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Wish not found")
+    db.delete(w)
+    db.commit()
+
+
+# ---------- capsules (time-locked notes) ----------
+
+
+@app.get("/api/pair/me/capsules", response_model=list[CapsuleOut])
+def list_capsules(auth: tuple[Member, Session] = Depends(_auth)) -> list[CapsuleOut]:
+    member, db = auth
+    rows = (
+        db.execute(
+            select(Capsule)
+            .where(Capsule.pair_id == member.pair_id)
+            .order_by(Capsule.unlock_on.asc())
+        )
+        .scalars()
+        .all()
+    )
+    return [_serialize_capsule(r) for r in rows]
+
+
+@app.post(
+    "/api/pair/me/capsules",
+    response_model=CapsuleOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_capsule(
+    payload: CapsuleIn, auth: tuple[Member, Session] = Depends(_auth)
+) -> CapsuleOut:
+    member, db = auth
+    cap = Capsule(
+        id=_new_id(),
+        pair_id=member.pair_id,
+        author_slot=member.slot,
+        title=(payload.title or None),
+        body=payload.body,
+        unlock_on=payload.unlock_on,
+    )
+    db.add(cap)
+    db.commit()
+    db.refresh(cap)
+    return _serialize_capsule(cap)
+
+
+@app.post("/api/pair/me/capsules/{cap_id}/open", response_model=CapsuleOut)
+def open_capsule(cap_id: str, auth: tuple[Member, Session] = Depends(_auth)) -> CapsuleOut:
+    member, db = auth
+    cap = db.get(Capsule, cap_id)
+    if cap is None or cap.pair_id != member.pair_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Capsule not found")
+    if cap.unlock_on > _today():
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Capsule is still locked")
+    if cap.opened_at is None:
+        cap.opened_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(cap)
+    return _serialize_capsule(cap)
+
+
+@app.delete("/api/pair/me/capsules/{cap_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_capsule(cap_id: str, auth: tuple[Member, Session] = Depends(_auth)) -> None:
+    member, db = auth
+    cap = db.get(Capsule, cap_id)
+    if cap is None or cap.pair_id != member.pair_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Capsule not found")
+    db.delete(cap)
+    db.commit()
+
+
+# ---------- aggregate dashboard fetch ----------
+
+
+@app.get("/api/pair/me/dashboard", response_model=DashboardOut)
+def dashboard(auth: tuple[Member, Session] = Depends(_auth)) -> DashboardOut:
+    member, db = auth
+    pair = member.pair
+    today_ = _today()
+    return DashboardOut(
+        pair=_serialize_pair(pair, member.slot),
+        events=[
+            EventOut.model_validate(e)
+            for e in sorted(pair.events, key=lambda x: x.on_date)
+        ],
+        countdowns=[
+            CountdownOut.model_validate(c)
+            for c in sorted(pair.countdowns, key=lambda x: x.target_on)
+        ],
+        wishes=[
+            WishOut.model_validate(w)
+            for w in sorted(
+                pair.wishes,
+                key=lambda x: (x.done, x.order_index, x.created_at),
+            )
+        ],
+        capsules=[
+            _serialize_capsule(c, today_)
+            for c in sorted(pair.capsules, key=lambda x: x.unlock_on)
+        ],
+    )

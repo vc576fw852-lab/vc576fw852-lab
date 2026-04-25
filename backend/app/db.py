@@ -3,8 +3,9 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
+
 
 def _default_data_dir() -> Path:
     # Honour explicit override first, then a Fly-style /data volume mount,
@@ -45,3 +46,25 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+def _ensure_column(table: str, column: str, ddl: str) -> None:
+    """Add `column` to `table` if it doesn't already exist (lightweight SQLite migration)."""
+    inspector = inspect(engine)
+    if not inspector.has_table(table):
+        return
+    cols = {c["name"] for c in inspector.get_columns(table)}
+    if column in cols:
+        return
+    with engine.begin() as conn:
+        conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {ddl}"))
+
+
+def run_lightweight_migrations() -> None:
+    """Idempotent column additions for v2.
+
+    Run before `Base.metadata.create_all` so the new columns appear with sane
+    defaults on existing databases.
+    """
+    _ensure_column("pairs", "theme", "theme TEXT NOT NULL DEFAULT 'rose'")
+    _ensure_column("pairs", "appearance", "appearance TEXT NOT NULL DEFAULT 'dark'")
